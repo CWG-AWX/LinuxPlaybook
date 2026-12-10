@@ -1,0 +1,35 @@
+
+---
+- name: Discover operating systems across all servers
+  hosts: all
+  gather_facts: true
+  become: false
+  serial: 25
+
+  tasks:
+
+    - name: Display server operating system information
+      ansible.builtin.debug:
+        msg:
+          - "======================================"
+          - "HOSTNAME: {{ ansible_hostname | default(inventory_hostname) }}"
+          - "IP ADDRESS: {{ ansible_default_ipv4.address | default(ansible_host | default('Unknown')) }}"
+          - "OPERATING SYSTEM: {{ ansible_distribution | default(ansible_os_family | default('Unknown')) }}"
+          - "OS FAMILY: {{ ansible_os_family | default('Unknown') }}"
+          - "OS VERSION: {{ ansible_distribution_version | default(ansible_os_version | default('Unknown')) }}"
+          - "SYSTEM TYPE: {{ 'Windows' if ansible_os_family == 'Windows' else 'Linux/Unix' }}"
+          - "======================================"
+
+    - name: Confirm Windows servers
+      ansible.builtin.debug:
+        msg: "This server is running Windows."
+      when: ansible_os_family == "Windows"
+
+    - name: Confirm Linux servers
+      ansible.builtin.debug:
+        msg: "This server is running Linux."
+      when: ansible_os_family != "Windows"
+
+    - name: Confirm successful discovery
+      ansible.builtin.debug:
+        msg: "OS discovery completed successfully."
