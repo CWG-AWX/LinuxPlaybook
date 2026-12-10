@@ -1,0 +1,225 @@
+---
+# =============================================================================
+# Windows Security Patching, Reboot Handling & Audit Reporting
+#
+# Per host:
+#   1. Check WinRM reachability (unreachable hosts are reported, not dropped)
+#   2. Make sure Windows Update services can run
+#   3. Reboot first if a reboot is already pending (stale reboots break updates)
+#   4. Install updates (module reboots as needed), with automatic retries
+#   5. Reboot again if one is still required
+#   6. Wait for the host to come back online and verify it
+#   7. Write a CSV row; ONE email is sent at the very end
+#
+# Requires collections: ansible.windows, community.general
+# Provide secrets via AWX credential / vault: vault_smtp_password
+# =============================================================================
+- name: Windows Multi-Host Security Patching & Audit Reporting
+  hosts: all
+  gather_facts: false           # facts are gathered per host AFTER a reachability check
+  ignore_unreachable: true
+
+  vars:
+    email_recipient: "michael.obateru@cwg-plc.com, abdullateef.adekogbe@cwg-plc.com"
+    smtp_server: "smtp.gmail.com"
+    smtp_port: 587
+    smtp_user: "ignioservices@gmail.com"
+    smtp_pass: "{{ vault_smtp_password }}"
+
+    # --- tuning ---
+    patch_concurrency: 3                  # hosts patched at the same time (replaces serial)
+    update_retries: 3                     # extra attempts if win_updates fails (WinRM drop, WU timeout)
+    update_retry_delay: 120               # seconds between attempts
+    update_reboot_timeout: 3600           # max seconds win_updates waits for a reboot
+    online_timeout: 1200                  # max seconds to wait for host after patching
+    reboot_if_pending_before_patch: true  # clear a stale pending reboot before patching
+
+    # --- WinRM (read timeout must be higher than operation timeout) ---
+    ansible_winrm_operation_timeout_sec: 120
+    ansible_winrm_read_timeout_sec: 150
+
+  tasks:
+    # ------------------------------------------------------------------
+    # RUN-LEVEL SETUP (once for the whole run, shared with all hosts)
+    # ------------------------------------------------------------------
+    - name: 0a. Freeze report filename once for the entire run
+      ansible.builtin.set_fact:
+        report_file: "/tmp/windows_patch_report_{{ lookup('pipe', 'date +%Y%m%d_%H%M') }}.csv"
+      run_once: true
+
+    - name: 0b. Create CSV header
+      ansible.builtin.copy:
+        dest: "{{ report_file }}"
+        content: "Hostname,IP_Address,OS_Version,Patch_Status,Reboot_Action,Online_After_Patch,Notes,Timestamp\n"
+        force: false
+        mode: "0644"
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    # ------------------------------------------------------------------
+    # REACHABILITY + INITIAL VARIABLES
+    # ------------------------------------------------------------------
+    - name: 1. Check host is reachable over WinRM
+      ansible.windows.win_ping:
+      register: ping_result
+      ignore_errors: true
+
+    - name: 2a. Determine reachability
+      ansible.builtin.set_fact:
+        host_reachable: "{{ (ping_result.ping | default('')) == 'pong' }}"
+
+    - name: 2b. Initialize reporting variables
+      ansible.builtin.set_fact:
+        patch_status: "{{ 'No updates needed' if host_reachable | bool else 'UNREACHABLE' }}"
+        reboot_status: "{{ 'No reboot needed' if host_reachable | bool else 'N/A' }}"
+        online_after_patch: "{{ 'Yes' if host_reachable | bool else 'NO' }}"
+        notes: "{{ '' if host_reachable | bool else 'Host not reachable over WinRM at start of run' }}"
+        reporting_ip: "{{ ansible_host | default(inventory_hostname) }}"
+
+    - name: 3. Gather facts (reachable hosts only)
+      ansible.builtin.setup:
+      when: host_reachable | bool
+      ignore_errors: true
+
+    - name: 4. Record OS details
+      ansible.builtin.set_fact:
+        full_os_name: "{{ ansible_distribution | default('Unknown OS') }} {{ ansible_distribution_version | default('') }}"
+
+    # ------------------------------------------------------------------
+    # PATCHING
+    # ------------------------------------------------------------------
+    - name: 5. Patch host
+      when: host_reachable | bool
+      throttle: "{{ patch_concurrency }}"
+      block:
+        - name: Windows | Ensure Windows Update related services can run
+          ansible.windows.win_service:
+            name: "{{ item }}"
+            state: started
+          loop:
+            - wuauserv
+            - bits
+            - cryptsvc
+          ignore_errors: true
+
+        - name: Windows | Check for an already-pending reboot
+          ansible.windows.win_reg_stat:
+            path: "{{ item }}"
+          loop:
+            - 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+            - 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+          register: pending_flags
+
+        - name: Windows | Reboot first if a reboot is already pending
+          ansible.windows.win_reboot:
+            msg: "Reboot before patching (pending reboot detected)"
+            reboot_timeout: 1800
+            post_reboot_delay: 30
+          when:
+            - reboot_if_pending_before_patch | bool
+            - pending_flags.results | selectattr('exists') | list | length > 0
+          register: pre_reboot
+
+        - name: Windows | Search and install updates (module handles reboots)
+          ansible.windows.win_updates:
+            category_names:
+              - SecurityUpdates
+              - CriticalUpdates
+              - UpdateRollups
+              - DefinitionUpdates
+              - Updates
+            state: installed
+            reboot: true
+            reboot_timeout: "{{ update_reboot_timeout }}"
+          register: update_result
+          until: update_result is succeeded
+          retries: "{{ update_retries }}"
+          delay: "{{ update_retry_delay }}"
+
+        - name: Windows | Treat a mid-update unreachable result as a failure
+          ansible.builtin.fail:
+            msg: "Host became unreachable during updates: {{ update_result.msg | default('no detail') }}"
+          when: update_result.unreachable | default(false) | bool
+
+        - name: Windows | Reboot again if the module reports one is still required
+          ansible.windows.win_reboot:
+            msg: "Final reboot after patching"
+            reboot_timeout: 1800
+            post_reboot_delay: 30
+          when: update_result.reboot_required | default(false) | bool
+          register: final_reboot
+
+        - name: Windows | Record results
+          vars:
+            ok_count: "{{ update_result.installed_update_count | default(0) | int }}"
+            bad_count: "{{ update_result.failed_update_count | default(0) | int }}"
+          ansible.builtin.set_fact:
+            patch_status: >-
+              {{ 'Partial (' ~ ok_count ~ ' installed, ' ~ bad_count ~ ' failed)' if bad_count | int > 0
+                 else ('Success (' ~ ok_count ~ ' updates)' if ok_count | int > 0 else 'No updates needed') }}
+            reboot_status: >-
+              {{ 'Reboot Completed'
+                 if ((pre_reboot.rebooted | default(false)) or (update_result.rebooted | default(false)) or (final_reboot.rebooted | default(false)))
+                 else 'No reboot needed' }}
+
+      rescue:
+        - name: Windows | Record failure
+          ansible.builtin.set_fact:
+            patch_status: "Failed"
+            reboot_status: "Unknown (task failed)"
+            notes: "{{ (ansible_failed_result.msg | default('Unknown error') | string) | regex_replace('[\\r\\n\"]+', ' ') | truncate(300) }}"
+
+    # ------------------------------------------------------------------
+    # WAIT FOR THE HOST TO BE BACK ONLINE
+    # ------------------------------------------------------------------
+    - name: 6. Verify host is back online
+      when: host_reachable | bool
+      block:
+        - name: Wait for WinRM to respond
+          ansible.builtin.wait_for_connection:
+            delay: 15
+            sleep: 15
+            timeout: "{{ online_timeout }}"
+
+        - name: Confirm with win_ping
+          ansible.windows.win_ping:
+
+        - name: Record online status
+          ansible.builtin.set_fact:
+            online_after_patch: "Yes"
+
+      rescue:
+        - name: Record host did not come back
+          ansible.builtin.set_fact:
+            online_after_patch: "NO"
+            notes: "{{ notes }} | Host did not come back online within {{ online_timeout }}s"
+
+    # ------------------------------------------------------------------
+    # REPORT
+    # ------------------------------------------------------------------
+    - name: 7. Append host data to CSV
+      ansible.builtin.lineinfile:
+        path: "{{ report_file }}"
+        create: true
+        line: "\"{{ inventory_hostname }}\",\"{{ reporting_ip }}\",\"{{ full_os_name | trim }}\",\"{{ patch_status }}\",\"{{ reboot_status }}\",\"{{ online_after_patch }}\",\"{{ notes | trim }}\",\"{{ now().strftime('%Y-%m-%d %H:%M:%S') }}\""
+      delegate_to: localhost
+      become: false
+      throttle: 1
+      ignore_errors: true
+
+    - name: 8. Email final report (once, after all hosts finish)
+      community.general.mail:
+        host: "{{ smtp_server }}"
+        port: "{{ smtp_port }}"
+        username: "{{ smtp_user }}"
+        password: "{{ smtp_pass }}"
+        secure: starttls
+        to: "{{ email_recipient }}"
+        subject: "PROD WINDOWS AUDIT: Patching Report Complete"
+        body: "Hi Team, Kindly note that the Windows patching cycle is complete. See the attached CSV file for the patch report."
+        attach: "{{ report_file }}"
+      run_once: true
+      delegate_to: localhost
+      become: false
+      when: report_file is exists
